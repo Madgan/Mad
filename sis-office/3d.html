@@ -612,7 +612,9 @@ async function api(path, {method='GET', body, query, keepalive=false}={}){
   const j = await res.json(); return j && typeof j==='object' && 'data' in j && !Array.isArray(j) ? j.data : j;
 }
 const ym = back => { const d=new Date(monthStart(back)); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; };
-function applyMe(me){
+// `first` = the sync done when the office opens. Only then does the account's avatar replace this device's:
+// later replies can be older than an outfit just saved here, and must not undo it.
+function applyMe(me, first=false){
   if (!me) return; liveMe = Object.assign(liveMe||{}, me);
   if (me.name) S.name = me.name;
   if (me.job) S.role = me.job;
@@ -620,7 +622,7 @@ function applyMe(me){
   if ('show_in_ranking' in me) S.showInRanking = !!me.show_in_ranking;
   if (Number.isInteger(me.xp) && me.xp > (S.xp||0)) S.xp = me.xp;
   if (me.office_state) mergeState(me.office_state);
-  if (me.avatar && typeof me.avatar==='object'){ S.look = cleanLook(me.avatar); if (typeof player!=='undefined' && player.g){ player.look=S.look; rebuildPlayer(); } }
+  if (first && me.avatar && typeof me.avatar==='object'){ S.look = cleanLook(me.avatar); if (typeof player!=='undefined' && player.g){ player.look=S.look; rebuildPlayer(); } }
   save();
 }
 // XP changes in bursts (task done, bell, coffee): send the latest total once things settle.
@@ -675,7 +677,8 @@ if (LIVE) Object.assign(SIS, {
   },
   async saveAvatar(look){ await api(API_PATH.me, {method:'PATCH', body:{avatar:look}}); if (liveMe) liveMe.avatar=look; },
   async saveState(st){ await api(API_PATH.me, {method:'PATCH', body:{office_state:st}}); },
-  async saveXP(xp){ const me=await api(API_PATH.me, {method:'PATCH', body:{xp}}); if (me && Number.isInteger(me.xp)) S.xp=me.xp, save(), updateHUD(); },
+  // The reply can be older than XP earned while it was on its way: never let it lower the local total.
+  async saveXP(xp){ const me=await api(API_PATH.me, {method:'PATCH', body:{xp}}); if (me && Number.isInteger(me.xp) && me.xp>S.xp){ S.xp=me.xp; save(); updateHUD(); } },
   async logJob({area, amt, client}){
     const r = await api(API_PATH.jobLogs, {method:'POST', body:{project:area, amount:amt, client:client||null}});
     (S.jobLogs=S.jobLogs||[]).push({t:Date.parse(r && r.created_at)||Date.now(), id:r && r.id, area, amt, client:client||''}); save();
@@ -683,11 +686,13 @@ if (LIVE) Object.assign(SIS, {
 });
 // Pull the real profile and this user's job log for the last three months (job counts, recap, unbilled jobs).
 async function liveSync(){
-  const me = await api(API_PATH.me); applyMe(me);
-  if (!(me && me.avatar) && S.look) await SIS.saveAvatar(S.look);  // first time on SIS: upload the avatar made on this device
-  if ((S.xp||0) > ((me && me.xp)||0)) await SIS.saveXP(S.xp);       // this device is ahead (played before connecting): push it up
-  const merged=JSON.stringify(stateOf()); if (merged!==JSON.stringify(me && me.office_state)) await SIS.saveState(stateOf());
-  statePushed=merged;
+  const me = await api(API_PATH.me); applyMe(me, true);
+  // Catch-up pushes. A refused one (say the daily XP cap) must not stop the office from connecting; a login problem still does.
+  const soft = pr => pr.catch(e => { if (!(e instanceof ApiError) || e.status===401 || e.status===403) throw e; });
+  if (!(me && me.avatar) && S.look) await soft(SIS.saveAvatar(S.look));  // first time on SIS: upload the avatar made on this device
+  if ((S.xp||0) > ((me && me.xp)||0)) await soft(SIS.saveXP(S.xp));       // this device is ahead: push it up
+  const merged=JSON.stringify(stateOf());
+  if (merged!==JSON.stringify(me && me.office_state)) await soft(SIS.saveState(stateOf()).then(() => { statePushed=merged; })); else statePushed=merged;
   const months = await Promise.all([0,1,2].map(k => api(API_PATH.jobLogs, {query:{month:ym(k)}}).then(asList)));
   S.jobLogs = months.flat().map(j => ({t:Date.parse(j.created_at), id:j.id, area:j.project, amt:Number(j.amount)||0, client:j.client||''}));
   save();
@@ -1520,7 +1525,7 @@ sun.castShadow = true; sun.shadow.mapSize.set(coarse?1024:2048, coarse?1024:2048
 Object.assign(sun.shadow.camera, {left:-24, right:24, top:17, bottom:-17, near:1, far:90}); sun.shadow.bias = -.0004; sun.shadow.normalBias = .03;
 
 const MC = {};
-const M = (c, extra) => { const k=c+(extra?JSON.stringify(extra):''); return MC[k] || (MC[k] = new THREE.MeshLambertMaterial(Object.assign({color:c}, extra||{}))); };
+const M = (c, extra) => { const k=c+(extra?JSON.stringify(extra):''); if (MC[k]) return MC[k]; const m=MC[k]=new THREE.MeshLambertMaterial(Object.assign({color:c}, extra||{})); m.userData.vc=!extra; return m; };
 const B = c => MC['b'+c] || (MC['b'+c] = new THREE.MeshBasicMaterial({color:c}));
 function add(mesh, parent, x, y, z, cast=true){ mesh.position.set(x,y,z); mesh.castShadow=cast; mesh.receiveShadow=true; (parent||scene).add(mesh); return mesh; }
 // Every box is a rounded box: edges and corners are bevelled so nothing in the office looks sharp.
@@ -1528,12 +1533,17 @@ const RB_CACHE = {};
 function roundedBox(w,h,d){
   const key=w.toFixed(3)+'_'+h.toFixed(3)+'_'+d.toFixed(3);
   if (RB_CACHE[key]) return RB_CACHE[key];
-  const r=Math.min(Math.min(w,h,d)*.38, .1), g=new THREE.BoxGeometry(w,h,d,4,4,4);
+  // Each side needs a row of vertices at the edge and one a quarter of the way in (the rounding blends between them).
+  // Where the rounding is narrower than that quarter, the middle row is flat and redundant: 3 segments instead of 4.
+  const r=Math.min(Math.min(w,h,d)*.38, .1), seg=L => r>.003 && r<=L/4-1e-6 ? 3 : 4, sx=seg(w), sy=seg(h), sz=seg(d);
+  const g=new THREE.BoxGeometry(w,h,d,sx,sy,sz);
   if (r>.003){
-    const pos=g.attributes.position, nor=g.attributes.normal, v=new THREE.Vector3(), c=new THREE.Vector3(), n=new THREE.Vector3();
+    const pos=g.attributes.position, nor=g.attributes.normal, uv=g.attributes.uv, v=new THREE.Vector3(), c=new THREE.Vector3(), n=new THREE.Vector3();
     const ix=w/2-r, iy=h/2-r, iz=d/2-r;
+    const q=(x,L,sg) => sg===3 && Math.abs(Math.abs(x)-L/6)<L*1e-4 ? Math.sign(x)*L/4 : x;   // move the inner rows from 1/6 to 1/4
+    for (let i=0;i<uv.count;i++){ for (const f of ['getX','getY']){ const t=uv[f](i), u=Math.abs(t-1/3)<1e-4 ? .25 : Math.abs(t-2/3)<1e-4 ? .75 : t; if (u!==t) uv[f==='getX'?'setX':'setY'](i,u); } }
     for (let i=0;i<pos.count;i++){
-      v.fromBufferAttribute(pos,i);
+      v.fromBufferAttribute(pos,i); v.set(q(v.x,w,sx), q(v.y,h,sy), q(v.z,d,sz));
       c.set(Math.max(-ix,Math.min(ix,v.x)), Math.max(-iy,Math.min(iy,v.y)), Math.max(-iz,Math.min(iz,v.z)));
       n.copy(v).sub(c); if (n.lengthSq()<1e-12) n.fromBufferAttribute(nor,i); n.normalize();
       v.copy(c).addScaledVector(n,r); pos.setXYZ(i,v.x,v.y,v.z); nor.setXYZ(i,n.x,n.y,n.z);
@@ -1544,6 +1554,84 @@ function roundedBox(w,h,d){
 const box = (w,h,d,c,x,y,z,p,cast) => add(new THREE.Mesh(roundedBox(w,h,d), typeof c==='string'?M(c):c), p, x,y,z, cast);
 const cyl = (rt,rb,h,c,x,y,z,p,seg=16) => add(new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,seg), typeof c==='string'?M(c):c), p, x,y,z);
 const sph = (r,c,x,y,z,p,seg=16) => add(new THREE.Mesh(new THREE.SphereGeometry(r,seg,Math.round(seg*.75)), typeof c==='string'?M(c):c), p, x,y,z);
+
+/* ---------------- static batching ---------------- */
+// Phones choke on draw calls, not triangles. Everything under `root` that never moves is merged into a few big meshes:
+// plain-colour parts (materials from M(colour)) become one vertex-coloured mesh, the rest merge per material.
+// The original meshes stay in the scene on layer 1: not drawn, still hit by taps, so click targets keep working.
+// Not merged: anything under a node marked with live() (it moves or is shown/hidden on its own), under another
+// bake root, hidden at bake time, transparent, instanced, or a one-off material.
+const live = (...o) => { o.forEach(x => { if (x) x.userData.live=true; }); return o[0]; };
+const VC_MATS = {};
+const vcMat = side => VC_MATS[side] || (VC_MATS[side] = new THREE.MeshLambertMaterial({vertexColors:true, side}));
+const mergeable = m => (m.isMeshLambertMaterial || m.isMeshBasicMaterial) && !m.transparent && m.opacity===1 && m.visible && !m.wireframe && !m.alphaTest && m.depthTest && m.depthWrite;
+function bake(root){
+  root.userData.bakeRoot=true; root.updateMatrixWorld(true);
+  const inv=new THREE.Matrix4().copy(root.matrixWorld).invert(), groups=new Map(), cand=[];
+  const keyOf = (o,m) => (m.userData.vc ? 'vc'+m.side : m.uuid)+(o.castShadow?'c':'')+(o.receiveShadow?'r':'');
+  (function visit(o){
+    if (o!==root && (o.userData.live || o.userData.bakeRoot || o.userData.baked || !o.visible)) return;
+    if (o.isMesh && !o.isInstancedMesh && !o.userData.baked && o.renderOrder===0 && o.layers.mask===1 && o.geometry.attributes.position && o.geometry.attributes.normal && o.geometry.attributes.position.count<=65535){
+      const mats=Array.isArray(o.material) ? o.material : [o.material];
+      if (mats.every(mergeable)){ cand.push(o); new Set(mats.map(m => keyOf(o,m))).forEach(k => { const g=groups.get(k) || {n:0, parts:[]}; g.n++; groups.set(k,g); }); }
+    }
+    o.children.forEach(visit);
+  })(root);
+  const mx=new THREE.Matrix4(), nm=new THREE.Matrix3();
+  for (const o of cand){
+    const mats=Array.isArray(o.material) ? o.material : [o.material], geo=o.geometry;
+    // a one-off material gains nothing from merging: leave that mesh as it is
+    if (!mats.every(m => m.userData.vc || groups.get(keyOf(o,m)).n>1)) continue;
+    const total = geo.index ? geo.index.count : geo.attributes.position.count;
+    const ranges = Array.isArray(o.material) && geo.groups.length ? geo.groups.map(g => [g.start, Math.min(g.count, total-g.start), mats[g.materialIndex]]) : [[0, total, mats[0]]];
+    const byKey=new Map(); ranges.forEach(r => { const k=keyOf(o,r[2]); (byKey.get(k) || byKey.set(k,[]).get(k)).push(r); });
+    byKey.forEach((rs,k) => { const g=groups.get(k); g.mat=rs[0][2]; g.cast=o.castShadow; g.recv=o.receiveShadow; g.parts.push({o, rs}); });
+    o.layers.set(1);
+  }
+  groups.forEach(g => {
+    if (!g.parts.length) return;
+    const vc=!!g.mat.userData.vc, needUv=!vc && !!g.mat.map;
+    // 16-bit indices work on every phone: split into chunks of at most 65535 vertices
+    const chunks=[]; let cur=[], cv=0;
+    for (const pt of g.parts){ const c=pt.o.geometry.attributes.position.count; if (cv+c>65535 && cur.length){ chunks.push(cur); cur=[]; cv=0; } cur.push(pt); cv+=c; }
+    chunks.push(cur);
+    for (const ch of chunks){
+      let nv=0, ni=0; for (const {o,rs} of ch){ nv+=o.geometry.attributes.position.count; for (const r of rs) ni+=r[1]-r[1]%3; }
+      const P=new Float32Array(nv*3), N=new Float32Array(nv*3), C=vc ? new Uint8Array(nv*3) : null, U=needUv ? new Float32Array(nv*2) : null, I=new Uint16Array(ni);
+      let vo=0, io=0;
+      for (const {o,rs} of ch){
+        const geo=o.geometry, pa=geo.attributes.position, na=geo.attributes.normal, ua=geo.attributes.uv, idx=geo.index, cnt=pa.count;
+        mx.multiplyMatrices(inv, o.matrixWorld); nm.getNormalMatrix(mx); const e=mx.elements, q=nm.elements, flip=mx.determinant()<0;
+        const c0=rs[0][2].color, r0=Math.round(c0.r*255), g0=Math.round(c0.g*255), b0=Math.round(c0.b*255);
+        for (let i=0;i<cnt;i++){
+          const k=(vo+i)*3, x=pa.getX(i), y=pa.getY(i), z=pa.getZ(i), a=na.getX(i), b=na.getY(i), c=na.getZ(i);
+          P[k]=e[0]*x+e[4]*y+e[8]*z+e[12]; P[k+1]=e[1]*x+e[5]*y+e[9]*z+e[13]; P[k+2]=e[2]*x+e[6]*y+e[10]*z+e[14];
+          const nx=q[0]*a+q[3]*b+q[6]*c, ny=q[1]*a+q[4]*b+q[7]*c, nz=q[2]*a+q[5]*b+q[8]*c, l=Math.sqrt(nx*nx+ny*ny+nz*nz)||1;
+          N[k]=nx/l; N[k+1]=ny/l; N[k+2]=nz/l;
+          if (C){ C[k]=r0; C[k+1]=g0; C[k+2]=b0; }
+          if (U && ua){ U[(vo+i)*2]=ua.getX(i); U[(vo+i)*2+1]=ua.getY(i); }
+        }
+        for (const [start,rc,mat] of rs){
+          const other = C && mat!==rs[0][2] ? [Math.round(mat.color.r*255), Math.round(mat.color.g*255), Math.round(mat.color.b*255)] : null;
+          for (let i=start;i+2<start+rc;i+=3){
+            const a=vo+(idx?idx.getX(i):i), b=vo+(idx?idx.getX(i+1):i+1), c=vo+(idx?idx.getX(i+2):i+2);
+            I[io++]=a; I[io++]=flip?c:b; I[io++]=flip?b:c;
+            if (other) for (const t of [a,b,c]){ C[t*3]=other[0]; C[t*3+1]=other[1]; C[t*3+2]=other[2]; }
+          }
+        }
+        vo+=cnt;
+      }
+      const bg=new THREE.BufferGeometry();
+      bg.setAttribute('position', new THREE.BufferAttribute(P,3)); bg.setAttribute('normal', new THREE.BufferAttribute(N,3));
+      if (C) bg.setAttribute('color', new THREE.BufferAttribute(C,3,true));
+      if (U) bg.setAttribute('uv', new THREE.BufferAttribute(U,2));
+      bg.setIndex(new THREE.BufferAttribute(io===I.length ? I : I.subarray(0,io),1)); bg.computeBoundingSphere();
+      const m=new THREE.Mesh(bg, vc ? vcMat(g.mat.side) : g.mat); m.castShadow=g.cast; m.receiveShadow=g.recv; m.userData.baked=true; m.matrixAutoUpdate=false; root.add(m);
+    }
+  });
+}
+// Free the merged meshes of a subtree that is being thrown away (the player is rebuilt on every outfit change).
+const unbake = root => root.traverse(o => { if (o.userData.baked) o.geometry.dispose(); });
 function canvasTex(w,h,draw,rep){
   const c=document.createElement('canvas'); c.width=w; c.height=h; draw(c.getContext('2d'),w,h);
   const t=new THREE.CanvasTexture(c); t.anisotropy=4;
@@ -1716,7 +1804,7 @@ function buildFur(f){
     case 'bell': {
       cyl(.04,.04,1.25,'#7a5434',0,.62,0,g,8); cyl(.25,.3,.06,'#5e3f26',0,.03,0,g);
       box(.6,.05,.05,'#7a5434',0,1.25,0,g);
-      const hang=new THREE.Group(); hang.position.set(0,1.22,0); g.add(hang); f.hang=hang;
+      const hang=live(new THREE.Group()); hang.position.set(0,1.22,0); g.add(hang); f.hang=hang;
       add(new THREE.Mesh(new THREE.ConeGeometry(.2,.3,20,1,true), new THREE.MeshLambertMaterial({color:'#e8b44a', side:THREE.DoubleSide})),hang,0,-.2,0);
       sph(.06,'#e8b44a',0,-.05,0,hang,10); sph(.04,'#8a5a12',0,-.36,0,hang,8);
       g.userData.act='bell'; clickables.push(g);
@@ -1811,6 +1899,7 @@ function makeChar(L){
     else if (L.hat==='beanie'){ add(new THREE.Mesh(HALF(.255),M(hc)),hd,0,.04,0); cyl(.258,.258,.07,shadeHex(hc,-.2),0,.06,0,hd,22); sph(.06,'#f4f4f0',0,.31,0,hd,10); }
   }
   g.traverse(o => { if (o.isMesh){ o.castShadow=true; } });
+  live(g); g.updateMatrixWorld(true); [P.legL, P.legR, P.armL, P.armR].forEach(bake); bake(up);
   return {g,P};
 }
 function shadeHex(hex,a){
@@ -1827,7 +1916,7 @@ function spawn(def, kind){
   g.position.set(c.x,0,c.z); g.rotation.y=c.yaw; g.userData.char=c; clickables.push(g);
   const el=document.createElement('div'); el.className='nl'+(c.npc?' npc':kind==='me'?' me':''); $('#labels').appendChild(el); c.el=el;
   const bub=document.createElement('div'); bub.className='bub'; bub.hidden=true; $('#labels').appendChild(bub); c.bubEl=bub;
-  if (c.npc){ c.witch=addWitch(P.head,'#8a5aa8'); c.witch.visible=false; c.santa=addSanta(P.head); c.santa.visible=false; c.caishen=addCaishen(P.head); c.caishen.visible=false; }
+  if (c.npc){ c.witch=live(addWitch(P.head,'#8a5aa8')); c.witch.visible=false; c.santa=addSanta(P.head); c.santa.visible=false; c.caishen=addCaishen(P.head); c.caishen.visible=false; }
   chars.push(c); return c;
 }
 const player = spawn({id:'me', name:'我', look:S.look||DEFAULT_LOOK, tile:[14.5,17], face:'up'}, 'me');
@@ -1839,7 +1928,7 @@ const whoLook = id => id==='me' ? (S.look||DEFAULT_LOOK) : (PM[id]||N[id]||{}).l
 const whoName = id => id==='me' ? (S.name||'我') : (PM[id]||N[id]||{}).name || '同事';
 const whoRole = id => id==='me' ? jobName() : PM[id] ? ROLE[PM[id].role] : 'SIS';
 function rebuildPlayer(){
-  scene.remove(player.g); const i=clickables.indexOf(player.g); if (i>=0) clickables.splice(i,1);
+  scene.remove(player.g); unbake(player.g); const i=clickables.indexOf(player.g); if (i>=0) clickables.splice(i,1);
   const {g,P} = makeChar(player.look); g.position.set(player.x,0,player.z); g.rotation.y=player.yaw; g.userData.char=player;
   scene.add(g); clickables.push(g); player.g=g; player.P=P;
 }
@@ -1901,11 +1990,11 @@ const bulbSets=bulbMats.map((mat,j) => {
 });
 const batMat=new THREE.MeshBasicMaterial({color:'#1d1630', side:THREE.DoubleSide});
 const bats=Array.from({length:6}, (_,i) => {
-  const g=new THREE.Group(); fest.add(g); sph(.07,'#1d1630',0,0,0,g,8);
+  const g=live(new THREE.Group()); fest.add(g); sph(.07,'#1d1630',0,0,0,g,8);
   const wing = s => { const pv=new THREE.Group(); g.add(pv); const m=new THREE.Mesh(new THREE.PlaneGeometry(.32,.14), batMat); m.position.x=s*.17; m.rotation.x=-Math.PI/2; pv.add(m); return pv; };
   return {g, l:wing(-1), r:wing(1), rad:5+i*1.3, sp:.25+i*.04, y:2.2+(i%3)*.5, ph:i*1.1};
 });
-const ghost=new THREE.Group(); fest.add(ghost);
+const ghost=live(new THREE.Group()); fest.add(ghost);
 const gm=new THREE.MeshLambertMaterial({color:'#f4f1ff', emissive:'#6a6290', transparent:true, opacity:.88});
 add(new THREE.Mesh(new THREE.SphereGeometry(.28,18,14,0,Math.PI*2,0,Math.PI/2),gm),ghost,0,.35,0);
 add(new THREE.Mesh(new THREE.CylinderGeometry(.28,.34,.36,18,1,true),gm),ghost,0,.17,0);
@@ -1997,7 +2086,7 @@ $('#c-r').onclick = () => { goal={...rig, target:rig.target.clone(), th:rig.th-M
 $('#c-home').onclick = () => { follow=false; goal=homeView(); };
 
 /* ---------------- input ---------------- */
-const ray=new THREE.Raycaster(), ndc=new THREE.Vector2();
+const ray=new THREE.Raycaster(), ndc=new THREE.Vector2(); ray.layers.enable(1);  // merged originals live on layer 1
 function pick(cx,cy){
   ndc.set(cx/innerWidth*2-1, -(cy/innerHeight)*2+1); ray.setFromCamera(ndc, camera);
   for (const h of ray.intersectObjects(clickables, true)){
@@ -2136,7 +2225,7 @@ const riverPoint = () => { const p=VIS_PTS[Math.floor(Math.random()*VIS_PTS.leng
 const rippleGeo=new THREE.RingGeometry(.4,.48,28);
 const ripples=Array.from({length:12}, () => { const m=new THREE.Mesh(rippleGeo, new THREE.MeshBasicMaterial({color:'#e8f6ff', transparent:true, opacity:0, depthWrite:false, side:THREE.DoubleSide})); m.rotation.x=-Math.PI/2; m.visible=false; scene.add(m); return {m, life:0}; });
 function rippleAt(x,z){ const r=ripples.find(q => q.life<=0); if (!r) return; r.m.position.set(x,GROUND_Y+.035,z); r.life=2; r.m.visible=true; }
-const fish=new THREE.Group(); fish.rotation.order='YXZ'; fish.visible=false; scene.add(fish);
+const fish=live(new THREE.Group()); fish.rotation.order='YXZ'; fish.visible=false; scene.add(fish);
 { const b=sph(.16,'#f0a050',0,0,0,fish,10); b.scale.set(.5,.6,1.4); const tail=add(new THREE.Mesh(new THREE.ConeGeometry(.1,.16,4), M('#e08a3a')), fish, 0,0,-.27); tail.rotation.x=-Math.PI/2; }
 let rippleT=1, fishT=3, fishJ=null;
 function riverTick(dt,t){
@@ -2184,7 +2273,7 @@ PEAKS.forEach(([x,z,r,h],i) => {
 }
 const birdMat=new THREE.MeshBasicMaterial({color:'#3a3f4a', side:THREE.DoubleSide});
 const birds=Array.from({length:7}, (_,i) => {
-  const g=new THREE.Group(); scene.add(g);
+  const g=live(new THREE.Group()); scene.add(g);
   const wing = s => { const pv=new THREE.Group(); g.add(pv); const m=new THREE.Mesh(new THREE.PlaneGeometry(.5,.16), birdMat); m.position.x=s*.25; m.rotation.x=-Math.PI/2; pv.add(m); return pv; };
   return {g, l:wing(-1), r:wing(1), rad:7+i*1.8, sp:.18+i*.03, y:5+(i%3)*1.4, ph:i*.9};
 });
@@ -2216,7 +2305,7 @@ function makeCat(){
   return {g, legs, tail};
 }
 const pets=[['dog','狗狗',makeDog(),[20,23.5],'汪汪！','摸了摸狗狗'],['cat','猫咪',makeCat(),[36,17],'喵～','猫咪蹭了蹭你']].map(([kind,name,m,tile,say,pat]) => {
-  scene.add(m.g); m.g.scale.setScalar(1.3); m.g.userData.act='pet-'+kind; clickables.push(m.g);
+  scene.add(live(m.g)); m.g.scale.setScalar(1.3); m.g.userData.act='pet-'+kind; clickables.push(m.g);
   const bub=document.createElement('div'); bub.className='bub'; bub.hidden=true; $('#labels').appendChild(bub);
   const p={kind,name,...m,x:tile[0],z:tile[1],yaw:0,path:[],wait:2+Math.random()*3,ph:0,bub,until:0,say,pat,rest:false};
   ACTS['pet-'+kind] = () => { p.path=[]; p.wait=4; p.until=performance.now()+2500; p.bub.textContent=say; toast(pat); };
@@ -2283,7 +2372,7 @@ function doorLeaf(hx,hz,axis,sign,cx,cz,range){
   box(w,.05,d+.01,'#7b8494',gx,.05,gz,pv); box(w,.04,d+.01,'#7b8494',gx,.8,gz,pv);
   const [ex,ez]=along(len-.02); box(axis==='x'?.04:.05,.79,axis==='z'?.04:.05,'#7b8494',ex,.42,ez,pv);
   const [hx2,hz2]=along(len-.12); box(axis==='x'?.03:.09,.14,axis==='z'?.03:.09,'#d8dee6',hx2,.43,hz2,pv);
-  DOORS.push({pv,axis,sign,cx,cz,range,ang:0,target:0,hold:0});
+  live(pv); DOORS.push({pv,axis,sign,cx,cz,range,ang:0,target:0,hold:0});
 }
 [[5,6],[24,6],[5,13],[24,13]].forEach(([x,y]) => doorLeaf(x+.04,y+.5,'x',1,x+.5,y+.5,1.25));
 doorLeaf(29.5,9.04,'z',1,29.5,10,1.6); doorLeaf(29.5,10.96,'z',-1,29.5,10,1.6);
@@ -2436,7 +2525,7 @@ function setOfficeTag(text){
 }
 function applyJobOffice(){
   const role = JOB_BUILD[S.role] ? S.role : 'other';
-  if (!jobSets[role]){ const g=new THREE.Group(); scene.add(g); JOB_BUILD[role](g); jobSets[role]=g; }
+  if (!jobSets[role]){ const g=new THREE.Group(); scene.add(g); JOB_BUILD[role](g); jobSets[role]=g; bake(g); }
   Object.entries(jobSets).forEach(([k,g]) => { g.visible = k===role; });
   JOB_TILES.forEach(([x,y]) => { solid[y][x] = role!=='other'; });
   setOfficeTag(JOB_OFFICE[role]);
@@ -2528,7 +2617,7 @@ const fuTex = canvasTex(128,128,(g,W,H) => { g.fillStyle='#c8202a'; g.fillRect(0
 // hanging lanterns over the open office and front desk
 const lanterns=[];
 [[12,7.6],[17.5,7.6],[10.5,10],[19.4,10],[12,12.4],[17.5,12.4],[13,14.4],[17,14.4],[31,8.2],[31,11.8]].forEach(([x,z],i) => {
-  const g=new THREE.Group(); g.position.set(x,1.55,z); cny.add(g);
+  const g=live(new THREE.Group()); g.position.set(x,1.55,z); cny.add(g);
   cyl(.006,.006,.3,'#7a4b2a',0,-.15,0,g,4);
   const body=sph(.17,CNY_RED,0,-.42,0,g,16); body.scale.set(1,.82,1);
   cyl(.09,.09,.04,CNY_GOLD,0,-.29,0,g,12); cyl(.09,.09,.04,CNY_GOLD,0,-.55,0,g,12);
@@ -2559,7 +2648,7 @@ cBulbMats.forEach((mat,j) => {
   cny.add(im);
 });
 // lion dance: walks a loop around the open office, tap it for a daily red packet
-const lion=new THREE.Group(); cny.add(lion);
+const lion=live(new THREE.Group()); cny.add(lion);
 const lionHead=new THREE.Group(); lionHead.position.set(0,.78,.42); lion.add(lionHead);
 box(.56,.44,.46,CNY_RED,0,0,0,lionHead); box(.6,.12,.48,CNY_GOLD,0,.2,0,lionHead);
 box(.5,.12,.06,'#7a1418',0,-.14,.24,lionHead,false);
@@ -2620,7 +2709,7 @@ HANG_SPOTS.forEach(([x,z],i) => {
   cyl(.006,.006,.3,'#7a4b2a',0,-.15,0,g,4);
   const k=add(new THREE.Mesh(new THREE.OctahedronGeometry(.17,0), new THREE.MeshLambertMaterial({map:weaveTex})), g, 0,-.45,0); k.scale.set(1,1.2,.55); k.rotation.y=Math.PI/4;
   box(.02,.22,.005,'#e8c34a',-.03,-.72,0,g,false); box(.02,.2,.005,'#3f8a4f',.03,-.71,0,g,false);
-  ketupats.push({g, k:i*1.1});
+  ketupats.push({g:live(g), k:i*1.1});
 });
 raya.add(new THREE.Mesh(new THREE.PlaneGeometry(3.2,.42), new THREE.MeshBasicMaterial({map:bannerTex('Selamat Hari Raya · Maaf Zahir & Batin', RAYA_G, '#f6d27a', RAYA_GOLD)})));
 raya.children[raya.children.length-1].position.set(26,.5,7.01);
@@ -2685,7 +2774,7 @@ HANG_SPOTS.forEach(([x,z],i) => {
   add(new THREE.Mesh(new THREE.IcosahedronGeometry(.17,0), new THREE.MeshLambertMaterial({color:col, flatShading:true, emissive:col, emissiveIntensity:.25})), g, 0,-.45,0);
   cyl(.01,.01,.18,'#ffd23a',0,-.68,0,g,4);
   const s=new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex, color:col, blending:THREE.AdditiveBlending, depthWrite:false, transparent:true, opacity:.5})); s.scale.set(.9,.9,1); s.position.y=-.45; g.add(s);
-  kandils.push({g, s, k:i*1.3}); deepaGlows.push(s);
+  kandils.push({g:live(g), s, k:i*1.3}); deepaGlows.push(s);
 });
 deepa.add(new THREE.Mesh(new THREE.PlaneGeometry(3,.42), new THREE.MeshBasicMaterial({map:bannerTex('Happy Deepavali · Selamat Hari Deepavali', '#7a1f6a', '#ffd23a', '#ff8a1c')})));
 deepa.children[deepa.children.length-1].position.set(26,.5,7.01);
@@ -2719,7 +2808,7 @@ const XCOLS = ['#e8423a','#3fbf6a','#ffd25a'].map(c => new THREE.Color(c));
 const tree = new THREE.Group(); tree.position.set(16.6,0,9.8); xmas.add(tree);
 cyl(.12,.15,.35,'#7a4b2a',0,.17,0,tree,10);
 [[.95,.9,.6],[.75,.8,1.08],[.52,.7,1.5]].forEach(([r,h,y]) => add(new THREE.Mesh(new THREE.ConeGeometry(r,h,20), M('#2f7d4f')), tree, 0, y, 0));
-const star = add(new THREE.Mesh(new THREE.OctahedronGeometry(.15,0), B('#ffd25a')), tree, 0, 1.97, 0, false);
+const star = live(add(new THREE.Mesh(new THREE.OctahedronGeometry(.15,0), B('#ffd25a')), tree, 0, 1.97, 0, false));
 const starGlow = new THREE.Sprite(new THREE.SpriteMaterial({map:glowTex, color:'#fff2b0', blending:THREE.AdditiveBlending, depthWrite:false, transparent:true, opacity:.9}));
 starGlow.scale.set(1.3,1.3,1); starGlow.position.y=1.97; tree.add(starGlow);
 const ORN = ['#d65f4c','#f2c56b','#3b5bab','#f4f4f0'];
@@ -2998,6 +3087,8 @@ function loop(){
 }
 
 /* ---------------- boot ---------------- */
+// Merge everything that never moves (see bake). Festival sets are merged one by one so each can still be switched on and off as a whole.
+[fest, cny, raya, deepa, xmas].forEach(bake); bake(scene);
 applyQuality(qLevel);
 applyCam();
 refresh().then(async () => {
